@@ -370,8 +370,8 @@ struct Change {
     /// allocation can retain one outstanding unit until publication.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// One mask per slice, with a bit set for each detiled mip level.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -777,7 +777,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
@@ -895,11 +895,44 @@ fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -
     c.new
 }
 
+// Layouts have at most 16 mip levels. Keep a mask of completed title
+// levels per slice, with up to four slices inline. A volume uses slice 0.
+type PieceMasks = smallvec::SmallVec<[u16; 4]>;
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        let slice = slice as usize;
+        if slice >= done.len() {
+            done.resize(slice + 1, 0);
+        }
+        done[slice] |= bit;
+    }
+}
+
+// The title can request a range extending past the layout. In particular,
+// an exclusive end of 16 must include the top bit without wrapping to 0.
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
+}
+
 fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
-    c.done.extend(pieces);
-    if new.1 > c.new.1 && (new.0..new.1).all(|level| {
-        (0..slices).all(|slice| c.done.contains(&(level, slice)))
-    }) {
+    mark_pieces(&mut c.done, pieces);
+    if new.1 > c.new.1 && missing_in_range(&c.done, new, slices) == 0 {
         c.new = new;
     }
 }
@@ -2209,7 +2242,8 @@ fn advance_until(
                 && shown.is_none_or(|base| base > c.new.1);
             // A widened recovery read can supply extra retained pieces
             // while failing to detile any of the requested new levels.
-            let no_new = !drop_only && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
+            let requested = level_mask(c.new);
+            let no_new = !drop_only && !c.done.iter().any(|bits| bits & requested != 0);
             if gap || (drop_only && shown == Some(c.first)) || no_new {
                 r.changes.pop_front();
                 continue;
@@ -2242,14 +2276,11 @@ fn advance_until(
     None
 }
 
-fn missing_pieces(shape: &Shape, new: (u32, u32), done: &BTreeSet<(u32, u32)>) -> usize {
+fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
     let layout = shape.layout();
     let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if volume { 1 } else { layout.slices };
-    (new.0..new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !done.contains(p))
-        .count()
+    missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
 }
 
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
@@ -2586,7 +2617,13 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        // Over the target, stop dropping kept textures at a floor: dropping
+        // every kept mip makes the streamer load the same near textures
+        // again on the next look (visible as interior texture pop-in and
+        // shimmer). The floor is at most half the kept limit, so the trim
+        // can always free memory. (Adapted from skuza-oss/vodka #516.)
+        let floor = over_budget_floor(kept_floor(self.limit), self.limit);
+        while free < asked && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2643,8 +2680,45 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+/// On a tight-budget card (a target under 8 GiB, e.g. an 8 GB card) the
+/// retained cache is capped at 64 MiB instead, so active textures and ray
+/// tracing keep the residency: an evicted texture re-streams, a paged-out
+/// frame does not recover. (Adapted from skuza-oss/vodka #547.)
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| {
+        if target < (8 << 30) {
+            64 << 20
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
+}
+
+/// `LARP_KEPT_FLOOR_MB=<n>`: kept mip textures retained even while over
+/// the card's target. Unset on a tight limit (64 MiB, [`kept_limit`]) the
+/// floor is half of it (32 MiB); elsewhere it is off unless set. Set `0`
+/// to turn the retention off altogether.
+/// (Adapted from skuza-oss/vodka #516.)
+fn kept_floor(limit: u64) -> u64 {
+    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *FLOOR.get_or_init(|| parse_kept_floor(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref()));
+    match asked {
+        Some(bytes) => bytes,
+        None if limit <= (128 << 20) => limit / 2,
+        None => 0,
+    }
+}
+
+/// [`kept_floor`]'s parse: MiB in, bytes out, capped at 1 TiB of retention
+/// so a typo cannot ask for the whole card; `None` when unset or unreadable.
+fn parse_kept_floor(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.min(1 << 20) << 20)
+}
+
+/// The floor the over-budget trim stops at: the asked floor, but at most
+/// half the kept limit, so the trim can always free memory.
+fn over_budget_floor(floor: u64, limit: u64) -> u64 {
+    floor.min(limit / 2)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -4301,7 +4375,7 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, over_budget_floor, parse_kept_floor, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
@@ -4375,11 +4449,35 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(0, None), 64 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 64 << 20);
+        assert_eq!(kept_limit(9600 << 20, None), 400 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn kept_floor_is_off_by_default_and_parsed_in_mib() {
+        assert_eq!(parse_kept_floor(None), None);
+        assert_eq!(parse_kept_floor(Some("")), None);
+        assert_eq!(parse_kept_floor(Some("abc")), None);
+        assert_eq!(parse_kept_floor(Some(" 384 ")), Some(384 << 20));
+        assert_eq!(parse_kept_floor(Some("0")), Some(0));
+        assert_eq!(parse_kept_floor(Some(&u64::MAX.to_string())), Some((1 << 20) << 20));
+    }
+
+    #[test]
+    fn over_budget_floor_always_leaves_the_trim_room() {
+        // Small limits (cards under ~9 GB, or a low LARP_KEPT_MIPS_MB): the
+        // trim can still drop down to half the limit.
+        assert_eq!(over_budget_floor(384 << 20, 128 << 20), 64 << 20);
+        assert_eq!(over_budget_floor(384 << 20, 384 << 20), 192 << 20);
+        // Large limits: the asked floor holds.
+        assert_eq!(over_budget_floor(128 << 20, 512 << 20), 128 << 20);
+        // Off, or nothing kept: the trim drops everything, as before.
+        assert_eq!(over_budget_floor(0, 512 << 20), 0);
+        assert_eq!(over_budget_floor(384 << 20, 0), 0);
     }
 }
 
